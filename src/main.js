@@ -1,12 +1,13 @@
 import { PRESETS } from './presets.js';
-import { makePlan, genBroll, genFunny, funnyTitle } from './ai.js';
+import { makePlan, refinePlan, genBroll, genFunny, funnyTitle } from './ai.js';
 import { cutout } from './cutout.js';
 import { analyzeBeats, snapPlan } from './beat.js';
 import { Renderer } from './renderer.js';
 
 const $ = id => document.getElementById(id);
 const canvas = $('stage'), R = new Renderer(canvas);
-let items = [], beatData = null, preset = 'cinematic', musicEl = null, plan = null, audioNodes = null;
+let items = [], beatData = null, preset = 'freestyle', musicEl = null, plan = null, audioNodes = null;
+let planHistory = [], chatHistory = [];
 const status = m => $('status').textContent = m;
 
 // 프리셋 칩
@@ -70,39 +71,58 @@ $('file-music').onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
   musicEl = new Audio(URL.createObjectURL(f)); musicEl.crossOrigin = 'anonymous';
   $('beat-info').textContent = '비트 분석 중…';
-  try { beatData = await analyzeBeats(f); $('beat-info').textContent = `BPM ≈ ${beatData.bpm}, 비트 ${beatData.beats.length}개 감지`; }
-  catch { $('beat-info').textContent = '비트 분석 실패'; }
+  try {
+    beatData = await analyzeBeats(f);
+    $('beat-info').textContent = `BPM ≈ ${beatData.bpm}, 비트 ${beatData.beats.length}개 · 드롭 ${beatData.drops?.length || 0}곳 감지`;
+  } catch { $('beat-info').textContent = '비트 분석 실패'; }
 };
+
+// 플랜 적용 공통 함수
+function applyPlan(nextPlan) {
+  plan = nextPlan;
+  const beats = beatData?.beats;
+  if (beats) snapPlan(plan, beats);
+  R.beats = beats;
+  R.beatData = beatData;
+  R.stickerList = stickers;
+  if (stickers.length) {
+    plan.segments.forEach((s, i) => {
+      if (!s.sticker && (i % 2 === 1 || (i === 0 && plan.segments.length < 3))) {
+        s.sticker = { id: i % stickers.length, side: i % 4 < 2 ? 'right' : 'left', scale: .9 + (i % 3) * .1, delay: .15 };
+      }
+    });
+  }
+  $('plan-out').textContent = JSON.stringify(plan, null, 1);
+  R.load(plan, items, musicEl);
+}
 
 // 플랜 생성
 $('btn-plan').onclick = async () => {
   if (!items.length) return status('먼저 영상/사진을 올려주세요');
   const key = localStorage.getItem('gk') || '';
-  status('AI가 편집 중…'); $('btn-plan').disabled = true;
+  status('AI가 초안 편집 중…'); $('btn-plan').disabled = true;
   try {
     if ($('gen-broll').checked && key) {
       status('AI B-roll 생성 중…');
       try { await addUrl('image', await genBroll(key, $('prompt').value || 'cinematic scene'), 'ai'); } catch (e) { status('B-roll 실패: ' + e.message.slice(0, 80)); }
     }
-    plan = await makePlan({ key, prompt: $('prompt').value, clips: items, length: +$('length').value, preset, beats: beatData?.beats });
+    const nextPlan = await makePlan({ key, prompt: $('prompt').value, clips: items, length: +$('length').value, preset, beats: beatData?.beats });
     if ($('use-bug').checked) {
       const title = $('bug-title').value.trim() || await funnyTitle(key, $('prompt').value);
       R.bugInfo = { title, logo: $('bug-logo').value.trim() || '🎬' };
     } else R.bugInfo = null;
-    const beats = beatData?.beats; if (beats) snapPlan(plan, beats); R.beats = beats;
-    // 인물 스티커를 컷 옆에 번갈아 붙이기
-    R.stickerList = stickers;
-    if (stickers.length) plan.segments.forEach((s, i) => { if (i % 2 === 1 || i === 0 && plan.segments.length < 3) s.sticker = { id: i % stickers.length, side: i % 4 < 2 ? 'right' : 'left', scale: .9 + (i % 3) * .1, delay: .15 }; });
-    // AI가 만든 웃긴 장면을 마지막에 이어붙이기
+
     if (stickers.length && $('gen-funny').checked && key) {
       status('AI가 웃긴 장면 만드는 중…');
       try {
         const it = await addUrl('image', await genFunny(key, stickers[0].png, $('prompt').value), 'funny');
-        plan.segments.push({ clip: items.indexOf(it), start: 0, duration: 3.5, caption: '??!', transition: 'glitch' });
+        nextPlan.segments.push({ clip: items.indexOf(it), start: 0, duration: 3.5, caption: '??!', transition: 'glitch' });
       } catch (e) { status('웃긴 장면 실패: ' + e.message.slice(0, 80)); }
     }
-    $('plan-out').textContent = JSON.stringify(plan, null, 1);
-    R.load(plan, items, musicEl);
+
+    planHistory = []; chatHistory = [];
+    applyPlan(nextPlan);
+    addChatMsg('ai', `초안 완성! (${plan.segments.length}컷) 미리보기 보고 수정하고 싶은 부분을 편하게 말해줘.`);
     status(`플랜 완료 (${plan.segments.length}컷, ${key ? 'Gemini' : '규칙 기반'}). ▶ 미리보기를 눌러보세요`);
   } catch (e) { status('오류: ' + e.message); }
   $('btn-plan').disabled = false;
@@ -134,4 +154,66 @@ $('btn-export').onclick = async () => {
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type: mime }));
   a.download = 'reel.' + (mime.includes('mp4') ? 'mp4' : 'webm'); a.click();
   status('내보내기 완료 ✔');
+};
+
+// ==========================================
+// 🎬 대화형 AI 디렉팅 채팅 UI (자동 삽입)
+// ==========================================
+const chatBox = document.createElement('div');
+chatBox.style.cssText = 'margin-top:16px;padding:14px;border-radius:14px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);display:flex;flex-direction:column;gap:10px;';
+chatBox.innerHTML = `
+  <div style="display:flex;justify-content:space-between;align-items:center;">
+    <strong style="font-size:14px;color:#fff;">🎬 AI 디렉팅 채팅</strong>
+    <button id="btn-undo" type="button" style="font-size:12px;padding:4px 10px;border-radius:8px;background:rgba(255,255,255,0.1);color:#ddd;border:none;cursor:pointer;">↩ 되돌리기</button>
+  </div>
+  <div id="chat-log" style="max-height:160px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;font-size:13px;"></div>
+  <div style="display:flex;gap:8px;">
+    <input id="chat-in" type="text" placeholder="예: 2번 컷은 2분할로 바꾸고, 드롭 구간은 더 빠르게 쳐줘" style="flex:1;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,0.15);background:rgba(0,0,0,0.3);color:#fff;font-size:13px;">
+    <button id="chat-send" type="button" style="padding:0 16px;border-radius:10px;background:#ff2d55;color:#fff;border:none;font-weight:700;cursor:pointer;">수정</button>
+  </div>
+`;
+($('plan-out')?.parentElement || document.body).append(chatBox);
+
+function addChatMsg(role, text) {
+  const log = $('chat-log');
+  const d = document.createElement('div');
+  d.style.cssText = role === 'user'
+    ? 'align-self:flex-end;background:#ff2d55;color:#fff;padding:7px 11px;border-radius:10px 10px 2px 10px;max-width:85%;'
+    : 'align-self:flex-start;background:rgba(255,255,255,0.1);color:#eee;padding:7px 11px;border-radius:10px 10px 10px 2px;max-width:85%;';
+  d.textContent = text;
+  log.append(d);
+  log.scrollTop = log.scrollHeight;
+}
+
+async function sendDirecting() {
+  const input = $('chat-in'), msg = input.value.trim();
+  if (!msg) return;
+  if (!plan) return status('먼저 초안 플랜을 생성해 주세요!');
+  input.value = '';
+  addChatMsg('user', msg);
+  chatHistory.push({ role: 'user', text: msg });
+
+  const btn = $('chat-send'); btn.disabled = true; btn.textContent = '수정 중…';
+  try {
+    planHistory.push(structuredClone(plan)); // 되돌리기용 백업
+    const key = localStorage.getItem('gk') || '';
+    const res = await refinePlan({ key, currentPlan: plan, message: msg, history: chatHistory, clips: items, beats: beatData?.beats });
+    applyPlan(res.plan);
+    addChatMsg('ai', res.reply);
+    chatHistory.push({ role: 'ai', text: res.reply });
+    status('디렉팅 반영 완료! ▶ 미리보기로 확인해 보세요');
+  } catch (e) {
+    planHistory.pop();
+    addChatMsg('ai', '수정 실패: ' + e.message);
+  }
+  btn.disabled = false; btn.textContent = '수정';
+}
+
+$('chat-send').onclick = sendDirecting;
+$('chat-in').onkeydown = e => { if (e.key === 'Enter') sendDirecting(); };
+$('btn-undo').onclick = () => {
+  if (!planHistory.length) return status('되돌릴 이전 버전이 없습니다');
+  applyPlan(planHistory.pop());
+  addChatMsg('ai', '방금 전 버전으로 되돌렸어!');
+  status('이전 버전으로 복구됨');
 };

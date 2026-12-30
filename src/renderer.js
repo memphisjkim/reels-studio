@@ -1,13 +1,16 @@
 import { PRESETS } from './presets.js';
 import { sinceBeat } from './beat.js';
 
-// 9:16 cover 크롭 (중앙 기준, 약간 위쪽 가중)
-function cover(ctx, el, W, H, zoom = 1, dx = 0, dy = 0) {
+function cover(ctx, el, W, H, zoom = 1, dx = 0, dy = 0, box = null) {
   const w = el.videoWidth || el.naturalWidth, h = el.videoHeight || el.naturalHeight;
   if (!w) return;
-  const s = Math.max(W / w, H / h) * zoom;
+  const bx = box ? box.x : 0, by = box ? box.y : 0, bw = box ? box.w : W, bh = box ? box.h : H;
+  ctx.save();
+  if (box) { ctx.beginPath(); ctx.rect(bx, by, bw, bh); ctx.clip(); }
+  const s = Math.max(bw / w, bh / h) * zoom;
   const dw = w * s, dh = h * s;
-  ctx.drawImage(el, (W - dw) / 2 + dx, (H - dh) * 0.4 + dy, dw, dh);
+  ctx.drawImage(el, bx + (bw - dw) / 2 + dx, by + (bh - dh) * 0.4 + dy, dw, dh);
+  ctx.restore();
 }
 
 const ease = t => t < .5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
@@ -17,9 +20,8 @@ const spring = t => {
   return 1 - Math.pow(2, -10 * t) * Math.cos((t * 10 - 0.75) * ((2 * Math.PI) / 3));
 };
 
-// 현재 시간까지 지난 비트 개수 계산 (스톱모션 & 콜라주 타이밍용)
 function beatIndex(t, beats) {
-  if (!beats?.length) return Math.floor(t * 2); // 비트 없으면 0.5초 간격
+  if (!beats?.length) return Math.floor(t * 2);
   let idx = 0;
   for (let i = 0; i < beats.length; i++) {
     if (beats[i] <= t) idx = i + 1;
@@ -41,7 +43,6 @@ export class Renderer {
     this._grain = this._makeGrain();
   }
 
-  // 필름 그레인 텍스처 미리 생성 (성능 최적화)
   _makeGrain() {
     const gc = document.createElement('canvas');
     gc.width = 128; gc.height = 128;
@@ -50,7 +51,7 @@ export class Renderer {
     for (let i = 0; i < img.data.length; i += 4) {
       const v = Math.random() * 255;
       img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
-      img.data[i + 3] = 18; // 은은한 질감
+      img.data[i + 3] = 16;
     }
     gctx.putImageData(img, 0, 0);
     return gc;
@@ -59,7 +60,13 @@ export class Renderer {
   load(plan, items, audioEl) {
     this.plan = plan; this.items = items; this.audio = audioEl;
     let t = 0;
-    this.tl = plan.segments.map(s => { const o = { ...s, at: t }; t += s.duration; return o; });
+    // 프리스타일 모드일 때 컷마다 5가지 연출 모드를 다채롭게 배정
+    const modes = ['camcorder', 'blue_scrapbook', 'polaroid_pop', 'split', 'full_punch'];
+    this.tl = plan.segments.map((s, idx) => {
+      const o = { ...s, at: t, mode: modes[idx % modes.length] };
+      t += s.duration;
+      return o;
+    });
     this.total = t; this.cur = -1; this.seek(0);
   }
 
@@ -95,17 +102,16 @@ export class Renderer {
 
   stop() { this.playing = false; this.items.forEach(i => i.kind === 'video' && i.el.pause()); this.audio?.pause(); }
 
-  frame(seg, W, H, p, tr, alpha) {
+  frame(seg, W, H, p, tr, alpha, box = null) {
     const ctx = this.ctx, it = this.items[seg.clip], pr = PRESETS[this.plan.style] || PRESETS.vlog;
     ctx.save(); ctx.globalAlpha = alpha; ctx.filter = pr.filter;
 
     let zoom = 1.03 + p * 0.08, dx = 0, dy = 0;
-    // 더 쫀득한 비트 펀치 줌 + 미세 흔들림
     if (this.beats?.length) {
       const sb = sinceBeat(this.gt, this.beats);
       const punch = Math.max(0, 1 - sb / 0.16);
-      zoom += punch * punch * 0.11;
-      if (punch > 0.5) { dx += (Math.random() - 0.5) * 6 * punch; dy += (Math.random() - 0.5) * 6 * punch; }
+      zoom += punch * punch * 0.1;
+      if (punch > 0.55) { dx += (Math.random() - 0.5) * 5 * punch; dy += (Math.random() - 0.5) * 5 * punch; }
     }
 
     if (tr === 'zoom') zoom += (1 - ease(Math.min(1, p * 5))) * 0.25;
@@ -115,7 +121,7 @@ export class Renderer {
       ctx.filter += ' contrast(1.25) saturate(1.4)';
     }
 
-    cover(ctx, it.el, W, H, zoom, dx, dy);
+    cover(ctx, it.el, W, H, zoom, dx, dy, box);
     ctx.restore();
   }
 
@@ -123,9 +129,18 @@ export class Renderer {
     const { ctx, c } = this, W = c.width, H = c.height;
     this.gt = t;
     const i = this.segAt(t), s = this.tl[i], p = Math.min(1, (t - s.at) / s.duration);
-    const local = t - s.at, TD = 0.22; // 더 빠르고 경쾌한 전환
+    const local = t - s.at, TD = 0.22;
+    const pr = PRESETS[this.plan.style] || PRESETS.vlog;
 
     ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+
+    // 🎨 프리스타일 모드: 컷마다 완전히 다른 5가지 크리에이티브 씬 자동 전환
+    if (pr.freestyle) {
+      this.drawFreestyle(i, s, p, local, W, H, pr);
+      return;
+    }
+
+    // 기존 스타일들 (Y2K 콜라주, 시네마틱, 밈 등)
     if (local < TD && i > 0 && s.transition !== 'cut') {
       const prev = this.tl[i - 1];
       this.frame(prev, W, H, 1, 'none', 1);
@@ -134,22 +149,151 @@ export class Renderer {
       this.frame(s, W, H, p, 'none', 1);
     }
 
-    const pr = PRESETS[this.plan.style] || PRESETS.vlog;
+    if (this.items.length >= 2 && i % 2 === 1) this.collage(i, s, local, W, H);
+    this.drawOverlay(W, H, pr);
+    this.bug(t, W, H);
+    this.stickers(s, local, W, H);
+    if (s.caption) this.caption(s.caption, local, s.duration, pr, W, H);
+  }
 
-    // 1. 비트 싱크 멀티 콜라주 팝업 (짝수 세그먼트에서 자동 발동)
-    if (this.items.length >= 2 && i % 2 === 1) {
-      this.collage(i, s, local, W, H);
+  // [NEW] 자유분방한 프리스타일 멀티 씬 엔진
+  drawFreestyle(i, s, p, local, W, H, pr) {
+    const ctx = this.ctx;
+    const letterbox = { x: 0, y: H * 0.22, w: W, h: H * 0.52 }; // 16:9 레터박스 영역
+
+    if (s.mode === 'blue_scrapbook') {
+      // 씬 1: 일렉트릭 블루 스크랩북 + 사방 폴라로이드 + 중앙 스톱모션 누끼
+      ctx.fillStyle = '#0038ff';
+      ctx.fillRect(letterbox.x, letterbox.y, letterbox.w, letterbox.h);
+      this.scrapbookBurst(i, s, local, W, H, letterbox);
+    } else if (s.mode === 'split' && this.items.length >= 2) {
+      // 씬 2: 위/아래 2분할 다이나믹 화면
+      const nextClip = { ...s, clip: (s.clip + 1) % this.items.length };
+      this.frame(s, W, H, p, 'none', 1, { x: 0, y: 0, w: W, h: H * 0.5 - 3 });
+      this.frame(nextClip, W, H, p, 'none', 1, { x: 0, y: H * 0.5 + 3, w: W, h: H * 0.5 - 3 });
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, H * 0.5 - 3, W, 6);
+    } else if (s.mode === 'camcorder' || s.mode === 'polaroid_pop') {
+      // 씬 3 & 4: 레터박스 캠코더 브이로그 + 폴라로이드 팝업
+      this.frame(s, W, H, p, 'none', 1, letterbox);
+      if (s.mode === 'polaroid_pop' && this.items.length >= 2) {
+        this.collage(i, s, local, W, H);
+      }
+    } else {
+      // 씬 5: 풀스크린 9:16 비트 펀치
+      this.frame(s, W, H, p, 'zoom', 1);
     }
 
-    // 2. 은은한 비네팅 & 필름 그레인
+    this.drawOverlay(W, H, { ...pr, bars: false });
+
+    // 좌상단 캠코더 날짜/시간 타임스탬프 (시간이 흐르는 일기장 느낌)
+    const boxTop = (s.mode === 'split' || s.mode === 'full_punch') ? H * 0.06 : letterbox.y + 18;
+    this.timestamp(this.gt, W, boxTop);
+
+    // 우상단 미니 스톱모션 아바타 (누끼가 있을 때 화면 구석에서 계속 리액션)
+    if (s.mode !== 'blue_scrapbook') {
+      this.cornerAvatar(W, boxTop);
+    }
+
+    // 로우파이 미니멀 자막
+    if (s.caption) this.caption(s.caption, local, s.duration, pr, W, H, true);
+  }
+
+  // 일렉트릭 블루 배경 위에 폴라로이드 흩뿌리기 + 중앙 누끼
+  scrapbookBurst(segIdx, s, local, W, H, box) {
+    const ctx = this.ctx, k = W / 540;
+    const bNow = beatIndex(this.gt, this.beats);
+    const bStart = beatIndex(s.at, this.beats);
+    const count = Math.min(5, Math.max(2, bNow - bStart + 2));
+
+    const spots = [
+      { x: W * 0.2,  y: box.y + box.h * 0.35, rot: -0.18 },
+      { x: W * 0.8,  y: box.y + box.h * 0.32, rot: 0.16 },
+      { x: W * 0.24, y: box.y + box.h * 0.72, rot: 0.12 },
+      { x: W * 0.78, y: box.y + box.h * 0.70, rot: -0.14 },
+      { x: W * 0.5,  y: box.y + box.h * 0.24, rot: -0.05 }
+    ];
+
+    for (let j = 0; j < count; j++) {
+      const item = this.items[(s.clip + j) % this.items.length];
+      const w = item.el.videoWidth || item.el.naturalWidth;
+      const h = item.el.videoHeight || item.el.naturalHeight;
+      if (!w) continue;
+      const sp = spots[j % spots.length];
+      const sc = spring(Math.min(1, Math.max(0, local - j * 0.08) / 0.25));
+      const cw = W * 0.28, ch = cw * 1.15;
+
+      ctx.save();
+      ctx.translate(sp.x, sp.y);
+      ctx.rotate(sp.rot);
+      ctx.scale(sc, sc);
+      ctx.shadowColor = 'rgba(0,0,0,0.35)'; ctx.shadowBlur = 16 * k;
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(-cw / 2 - 5 * k, -ch / 2 - 5 * k, cw + 10 * k, ch + 22 * k);
+      ctx.shadowColor = 'transparent';
+      ctx.beginPath(); ctx.rect(-cw / 2, -ch / 2, cw, ch); ctx.clip();
+      const scale = Math.max(cw / w, ch / h);
+      ctx.drawImage(item.el, (-w * scale) / 2, (-h * scale) / 2, w * scale, h * scale);
+      ctx.restore();
+    }
+
+    // 중앙에 스톱모션 누끼 스티커 배치
+    if (this.stickerList?.length) {
+      const st = this.stickerList[bNow % this.stickerList.length];
+      const cv = st.canvas;
+      const h = box.h * 0.72, w = h * cv.width / cv.height;
+      ctx.save();
+      ctx.translate(W / 2, box.y + box.h * 0.54);
+      ctx.rotate(bNow % 2 === 0 ? -0.07 : 0.07);
+      ctx.shadowColor = 'rgba(0,0,0,0.4)'; ctx.shadowBlur = 20 * k;
+      ctx.drawImage(cv, -w / 2, -h / 2, w, h);
+      ctx.restore();
+    }
+  }
+
+  // 좌상단 캠코더 날짜/시간 표시 (시간이 흐르는 효과)
+  timestamp(t, W, topY) {
+    const ctx = this.ctx, k = W / 540;
+    const now = new Date();
+    const dateStr = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')}`;
+    const totalMins = 9 * 60 + Math.floor((t / Math.max(1, this.total)) * 720); // 09:00 ~ 21:00 흐름
+    const hh = String(Math.floor(totalMins / 60) % 24).padStart(2, '0');
+    const mm = String(totalMins % 60).padStart(2, '0');
+
+    ctx.save();
+    ctx.font = `600 ${19 * k}px "Courier New", monospace`;
+    ctx.fillStyle = 'rgba(255,255,255,0.92)';
+    ctx.shadowColor = 'rgba(0,0,0,0.85)'; ctx.shadowBlur = 6 * k;
+    ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    ctx.fillText(dateStr, 20 * k, topY);
+    ctx.fillText(`${hh}:${mm}`, 20 * k, topY + 22 * k);
+    ctx.restore();
+  }
+
+  // 우상단 미니 스톱모션 아바타 (영상 내내 포즈 변경)
+  cornerAvatar(W, topY) {
+    if (!this.stickerList?.length) return;
+    const ctx = this.ctx, k = W / 540;
+    const bIdx = beatIndex(this.gt, this.beats);
+    const cv = this.stickerList[bIdx % this.stickerList.length].canvas;
+    const h = 115 * k, w = h * cv.width / cv.height;
+
+    ctx.save();
+    ctx.translate(W - 24 * k - w / 2, topY + h / 2);
+    ctx.rotate(bIdx % 2 === 0 ? -0.1 : 0.1);
+    ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 10 * k;
+    ctx.drawImage(cv, -w / 2, -h / 2, w, h);
+    ctx.restore();
+  }
+
+  drawOverlay(W, H, pr) {
+    const ctx = this.ctx;
     const g = ctx.createRadialGradient(W / 2, H / 2, H * .32, W / 2, H / 2, H * .78);
-    g.addColorStop(0, 'transparent'); g.addColorStop(1, 'rgba(0,0,0,.42)');
+    g.addColorStop(0, 'transparent'); g.addColorStop(1, 'rgba(0,0,0,.38)');
     ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
 
     ctx.save();
-    ctx.globalAlpha = 0.35;
-    const pat = ctx.createPattern(this._grain, 'repeat');
-    ctx.fillStyle = pat;
+    ctx.globalAlpha = 0.3;
+    ctx.fillStyle = ctx.createPattern(this._grain, 'repeat');
     ctx.translate((Math.random() * 64) | 0, (Math.random() * 64) | 0);
     ctx.fillRect(-64, -64, W + 128, H + 128);
     ctx.restore();
@@ -159,25 +303,19 @@ export class Renderer {
       ctx.fillRect(0, 0, W, H * .08);
       ctx.fillRect(0, H * .92, W, H * .08);
     }
-
-    // 3. 미니멀 릴스 뱃지 & 스톱모션 누끼 스티커 & 타이포
-    this.bug(t, W, H);
-    this.stickers(s, local, W, H);
-    if (s.caption) this.caption(s.caption, local, s.duration, pr, W, H);
   }
 
-  // [NEW] 박자에 맞춰 사진 카드가 팡팡 쌓이는 콜라주(PiP) 연출
   collage(segIdx, s, local, W, H) {
     const ctx = this.ctx, k = W / 540;
     const bNow = beatIndex(this.gt, this.beats);
     const bStart = beatIndex(s.at, this.beats);
-    const count = Math.min(3, bNow - bStart); // 세그먼트 내 비트마다 최대 3장 팝업
+    const count = Math.min(3, bNow - bStart);
     if (count <= 0) return;
 
     const slots = [
-      { x: W * 0.28, y: H * 0.28, rot: -0.11 },
-      { x: W * 0.72, y: H * 0.44, rot: 0.09 },
-      { x: W * 0.32, y: H * 0.56, rot: -0.06 }
+      { x: W * 0.28, y: H * 0.34, rot: -0.11 },
+      { x: W * 0.72, y: H * 0.46, rot: 0.09 },
+      { x: W * 0.32, y: H * 0.58, rot: -0.06 }
     ];
 
     for (let j = 0; j < count; j++) {
@@ -191,8 +329,7 @@ export class Renderer {
       const sc = spring(Math.min(1, age / 0.28));
       const out = Math.min(1, (s.duration - local) / 0.15);
 
-      const cardW = W * 0.42;
-      const cardH = cardW * 1.18;
+      const cardW = W * 0.38, cardH = cardW * 1.18;
       const sl = slots[(segIdx + j) % slots.length];
 
       ctx.save();
@@ -201,32 +338,21 @@ export class Renderer {
       ctx.rotate(sl.rot);
       ctx.scale(sc, sc);
 
-      // 흰색 폴라로이드/스티커 프레임 + 그림자
-      ctx.shadowColor = 'rgba(0,0,0,0.45)';
-      ctx.shadowBlur = 24 * k;
-      ctx.shadowOffsetY = 8 * k;
+      ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 22 * k; ctx.shadowOffsetY = 8 * k;
       ctx.fillStyle = '#fff';
-      ctx.beginPath();
-      ctx.roundRect(-cardW / 2 - 6 * k, -cardH / 2 - 6 * k, cardW + 12 * k, cardH + 12 * k, 16 * k);
-      ctx.fill();
+      ctx.beginPath(); ctx.roundRect(-cardW / 2 - 6 * k, -cardH / 2 - 6 * k, cardW + 12 * k, cardH + 22 * k, 12 * k); ctx.fill();
 
-      // 카드 내부 이미지 크롭
       ctx.shadowColor = 'transparent';
-      ctx.beginPath();
-      ctx.roundRect(-cardW / 2, -cardH / 2, cardW, cardH, 11 * k);
-      ctx.clip();
-
+      ctx.beginPath(); ctx.roundRect(-cardW / 2, -cardH / 2, cardW, cardH, 8 * k); ctx.clip();
       const scale = Math.max(cardW / w, cardH / h);
       ctx.drawImage(item.el, (-w * scale) / 2, (-h * scale) / 2, w * scale, h * scale);
       ctx.restore();
     }
   }
 
-  // [UPGRADE] 트렌디한 미니멀 릴스/캠코더 상단 뱃지 (촌스러운 예능 자막 대체)
   bug(t, W, H) {
     const b = this.bugInfo; if (!b) return;
-    const k = W / 540, ctx = this.ctx;
-    const e = spring(Math.min(1, t / 0.45));
+    const k = W / 540, ctx = this.ctx, e = spring(Math.min(1, t / 0.45));
     if (e <= 0) return;
 
     ctx.save();
@@ -239,34 +365,22 @@ export class Renderer {
     const tw = ctx.measureText(label).width;
     const bh = 34 * k, bw = tw + 38 * k;
 
-    // 반투명 다크 글래스 알약 형태
     ctx.fillStyle = 'rgba(15, 15, 18, 0.55)';
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
     ctx.lineWidth = 1.5 * k;
-    ctx.beginPath();
-    ctx.roundRect(0, 0, bw, bh, bh / 2);
-    ctx.fill();
-    ctx.stroke();
+    ctx.beginPath(); ctx.roundRect(0, 0, bw, bh, bh / 2); ctx.fill(); ctx.stroke();
 
-    // 깜빡이는 빨간 REC 포인트 점
     ctx.fillStyle = Math.floor(t * 2.5) % 2 === 0 ? '#ff2d55' : 'rgba(255, 45, 85, 0.35)';
-    ctx.beginPath();
-    ctx.arc(16 * k, bh / 2, 4.5 * k, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.beginPath(); ctx.arc(16 * k, bh / 2, 4.5 * k, 0, Math.PI * 2); ctx.fill();
 
-    ctx.fillStyle = '#fff';
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fff'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
     ctx.fillText(label, 28 * k, bh / 2 + 1 * k);
     ctx.restore();
   }
 
-  // [UPGRADE] 비트 싱크 스톱모션 누끼 + 흰색 다이컷 스티커 테두리
   stickers(s, local, W, H) {
     if (!this.stickerList?.length) return;
     const bIdx = beatIndex(this.gt, this.beats);
-
-    // 박자마다 스티커 포즈(이미지)를 번갈아 바꿔 스톱모션 느낌 구현
     const baseId = s.sticker?.id ?? 0;
     const activeSticker = this.stickerList[(baseId + bIdx) % this.stickerList.length] || this.stickerList[baseId];
     if (!activeSticker) return;
@@ -285,8 +399,6 @@ export class Renderer {
     const t = local - bd; if (t < 0) return;
     const pop = spring(Math.min(1, t / 0.3));
     const out = Math.min(1, (s.duration - local) / .15);
-
-    // 박자마다 뚝뚝 끊기는 각도 스냅 (-9도 / +9도)
     const snapRot = (bIdx % 2 === 0 ? -0.14 : 0.14);
     const beatBounce = this.beats?.length ? Math.max(0, 1 - sinceBeat(this.gt, this.beats) / 0.14) * 0.08 : 0;
 
@@ -301,27 +413,33 @@ export class Renderer {
     ctx.translate(x + w / 2, y + h);
     ctx.rotate(snapRot);
 
-    // 흰색 스티커 테두리(다이컷) + 그림자
-    ctx.shadowColor = '#ffffff';
-    ctx.shadowBlur = 0;
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 0;
     const border = 5 * k;
     for (let a = 0; a < 8; a++) {
       const ang = (a / 8) * Math.PI * 2;
       ctx.drawImage(cv, -w / 2 + Math.cos(ang) * border, -h + Math.sin(ang) * border, w, h);
     }
 
-    ctx.shadowColor = 'rgba(0,0,0,0.45)';
-    ctx.shadowBlur = 18 * k;
+    ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 18 * k;
     ctx.drawImage(cv, -w / 2, -h, w, h);
     ctx.restore();
   }
 
-  // 모션 타이포그래피: 단어 단위 펀치 등장
-  caption(text, local, dur, pr, W, H) {
+  caption(text, local, dur, pr, W, H, minimal = false) {
     const ctx = this.ctx, k = W / 540, words = text.split(' ');
     ctx.save();
-    ctx.font = pr.font.replace(/(\d+)px/, (_, n) => n * k * 0.78 + 'px');
+    ctx.font = pr.font.replace(/(\d+)px/, (_, n) => n * k * (minimal ? 0.52 : 0.78) + 'px');
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+    if (minimal) {
+      const a = Math.min(1, local / 0.2), out = Math.min(1, (dur - local) / 0.2);
+      ctx.globalAlpha = a * Math.max(0, out);
+      ctx.shadowColor = 'rgba(0,0,0,0.9)'; ctx.shadowBlur = 10 * k;
+      ctx.fillStyle = '#fff';
+      ctx.fillText(text, W / 2, H * 0.70);
+      ctx.restore();
+      return;
+    }
 
     const lines = words.length > 3
       ? [words.slice(0, Math.ceil(words.length / 2)).join(' '), words.slice(Math.ceil(words.length / 2)).join(' ')]
@@ -342,7 +460,6 @@ export class Renderer {
 
         ctx.globalAlpha = Math.min(1, a * 2) * Math.max(0, out);
         ctx.save(); ctx.translate(x + total[j] / 2, y);
-
         if (pr.caption === 'pop') ctx.scale(e, e);
         else if (pr.caption === 'slide') ctx.translate((1 - ease(a)) * -50 * k, 0);
         else ctx.translate(0, (1 - ease(a)) * 20 * k);
