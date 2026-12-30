@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reels Studio – AI 릴스 편집기</title>
+<meta name="description" content="영상과 사진을 올리고 원하는 방향을 입력하면 AI가 릴스로 편집해 주는 개인용 스튜디오">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;800&family=Black+Han+Sans&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="src/style.css">
+</head>
+<body>
+<div class="bg-orb o1"></div><div class="bg-orb o2"></div>
+<header class="top">
+  <h1><span class="logo">◐</span> Reels Studio</h1>
+  <button id="btn-settings" class="ghost">⚙ API 키</button>
+</header>
+<main class="layout">
+  <section class="panel left">
+    <h2>1. 소스</h2>
+    <label id="drop" class="drop" for="file-media">
+      <b>영상 · 사진 드롭</b><span>또는 클릭해서 선택</span>
+      <input id="file-media" type="file" accept="video/*,image/*" multiple hidden>
+    </label>
+    <div id="clips" class="clips"></div>
+    <label class="mini">🎵 음악 (비트싱크)
+      <input id="file-music" type="file" accept="audio/*">
+    </label>
+    <div id="beat-info" class="hint"></div>
+
+    <h2>🧍 인물 스티커</h2>
+    <div class="hint">위 썸네일을 클릭하면 인물만 오려져요 (영상은 현재 프레임 기준). 편집 시 영상 옆에 튀어나옵니다.</div>
+    <div id="stickers" class="clips"></div>
+    <label class="check"><input type="checkbox" id="gen-funny" checked> AI가 오린 인물로 웃긴 장면 만들어 이어붙이기 (API 키 필요)</label>
+
+    <h2>2. 방향</h2>
+    <textarea id="prompt" rows="4" placeholder="예: 도쿄 여행 브이로그, 시네마틱하게, 빠른 비트 컷, 첫 컷은 임팩트 있게"></textarea>
+    <div id="presets" class="presets"></div>
+    <label class="check"><input type="checkbox" id="gen-broll"> AI 생성 B-roll 이미지 추가 (API 키 필요)</label>
+    <label class="check"><input type="checkbox" id="use-bug"> 📺 예능식 좌상단 로고+제목 추가</label>
+    <input id="bug-logo" type="text" placeholder="로고 (이모지/글자, 예: 🔥 or MY)" class="txt">
+    <input id="bug-title" type="text" placeholder="제목 (비우면 AI가 웃긴 제목 자동 생성)" class="txt">
+    <label class="mini">길이(초) <input id="length" type="number" value="15" min="5" max="60"></label>
+    <button id="btn-plan" class="primary">✨ AI 편집 플랜 생성</button>
+    <pre id="plan-out" class="plan"></pre>
+  </section>
+
+  <section class="panel center">
+    <div class="phone"><canvas id="stage" width="540" height="960"></canvas></div>
+    <div class="controls">
+      <button id="btn-play" class="ghost">▶ 미리보기</button>
+      <button id="btn-export" class="primary">⬇ 1080×1920 내보내기</button>
+    </div>
+    <div id="status" class="hint"></div>
+  </section>
+</main>
+
+<dialog id="dlg">
+  <form method="dialog">
+    <h3>Gemini API 키</h3>
+    <p class="hint">브라우저 localStorage에만 저장됩니다. 키가 없으면 규칙 기반 편집으로 동작합니다.</p>
+    <input id="api-key" type="password" placeholder="AIza...">
+    <menu><button value="cancel" class="ghost">닫기</button><button id="save-key" value="ok" class="primary">저장</button></menu>
+  </form>
+</dialog>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
